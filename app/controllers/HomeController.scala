@@ -50,18 +50,27 @@ class HomeController @Inject()(
     s"http://$host:$port/solr/$core/select"
   }
 
+  // Halve scores at `distance` km from `point`; items without coordinates are unaffected
+  private val proximity: Option[String] = for {
+    point <- config.getOptional[String]("solr.proximity.point")
+    distance <- config.getOptional[Int]("solr.proximity.distance")
+  } yield s"if(exists(lat),recip(geodist(latlng,$point),1,$distance,$distance),1)"
+
   private def typeSettings(kind: Option[String]): Seq[(String, String)] =
     kind.map(s => configSettings(s"solr.$s")).getOrElse(Seq.empty[(String, String)])
 
   def query(text: String, kind: Option[String], phone: Boolean, pop: Boolean): Future[Seq[Match]] = {
-    val popBoost: Seq[(String, String)] = if(pop) Seq("bf" -> "population") else Seq.empty[(String,String)]
+    // Boost by log10(population), which is 1 for unpopulated items
+    val popWeight = config.get[Double](if(pop) "solr.population.boosted" else "solr.population.default")
+    val popBoost: Seq[(String, String)] = Seq("boost" -> s"pow(log(sum(population,10)),$popWeight)")
+    val proximityBoost: Seq[(String, String)] = proximity.map("boost" -> _).toSeq
     val params: Seq[(String,String)] = Seq(
       // NB: Solr 10 scores phonetic matches lower relative to alternate names than Solr 6
       "qf" -> ("name_exact^5.0 name^1.0 alternateNames" + (if(phone) " name_phone^0.55" else "")),
       "pf" -> "name^50 alternateNames^20",
       "defType" -> "edismax",
       "q" -> text
-    ) ++ kind.map(k => "fq" -> s"type:$k").toSeq ++ typeSettings(kind) ++ solrSettings ++ popBoost
+    ) ++ kind.map(k => "fq" -> s"type:$k").toSeq ++ typeSettings(kind) ++ solrSettings ++ popBoost ++ proximityBoost
 
     logger.debug(s"Solr params: $params")
 
